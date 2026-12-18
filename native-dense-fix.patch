@@ -1,0 +1,127 @@
+diff --git a/include/basalt/models/qwen4exp/prefill/gemm.hpp b/include/basalt/models/qwen4exp/prefill/gemm.hpp
+index c01f1c9..f3605d8 100644
+--- a/include/basalt/models/qwen4exp/prefill/gemm.hpp
++++ b/include/basalt/models/qwen4exp/prefill/gemm.hpp
+@@ -130,6 +130,7 @@ private:
+     float* nat_ = nullptr;        ///< native_bf16's FP32 products (bind_native)
+     int64_t nat_elems_ = 0;
+     static constexpr int kQ8_0 = 8;
++    static constexpr int kBF16 = 30;
+     /// X [T][K] (FP16) rounded into the bound plane as prefill/q8_gemm.hpp's activations.
+     void q8_act(const uint16_t* X, int64_t T, int64_t K);
+     /// The rows of a [N][K] Q8_0 matrix whose planes the scratch holds at once.
+diff --git a/src/models/qwen4exp/decode/layer_internal.hpp b/src/models/qwen4exp/decode/layer_internal.hpp
+index 0a8a913..1a89e55 100644
+--- a/src/models/qwen4exp/decode/layer_internal.hpp
++++ b/src/models/qwen4exp/decode/layer_internal.hpp
+@@ -69,6 +69,11 @@ static inline bool sform_of(const WeightRef& r, basalt::kernels::SForm& f, const
+ // carried, not derived - see the note on `SForm::act_kind`
+ return true;}
+ static inline bool plane_ptrs(const WeightRef& r, const std::string& name, Planes& out, std::string& err) {
++    // A tensor served from the source GGUF (NativeDense) carries no arena planes: its index row holds the shape
++    // only, and gemv_quantized's native branch reads `native_data` itself, never the planes below.  Hand back
++    // empty ones rather than fail - every caller passes them straight to `gemv_quantized` (or `shared_expert`,
++    // whose native entries likewise replace the projections), which takes the native branch first.
++    if (r.native_data) { out = Planes{}; return true; }
+ // S2, S4 AND S8 ALL SPLIT THE SAME WAY.  The plane LOCATION does not depend on the code width - the three sizes come
+ // from the index and are checked against the tensor below - so the guard is here to catch a tensor that is not
+ // quantized at all, not to pick a decoder.  WHICH KERNEL reads the planes is the caller's choice and the two differ: an
+diff --git a/src/models/qwen4exp/prefill/gemm.cu b/src/models/qwen4exp/prefill/gemm.cu
+index d74d624..4068f2b 100644
+--- a/src/models/qwen4exp/prefill/gemm.cu
++++ b/src/models/qwen4exp/prefill/gemm.cu
+@@ -668,6 +668,17 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
+         q8_multi(X, T, K, &o, 1, beta != 0.0f ? prefill::q8::Epilogue::Add : prefill::q8::Epilogue::Store);
+         return;
+     }
++    if (ggml_type == kBF16) {   // BF16: dense values, not GGUF blocks -- widen them to the FP16 rows the product
++                                // reads (exact within FP16's range), in the row slices a quantized type would take
++        const int64_t rows = scratch_elems_ / K;
++        if (rows <= 0) { basalt::log::error("basalt", "prefill gemm: scratch too small for K=%lld", (long long) K); std::exit(1); }
++        for (int64_t r0 = 0; r0 < N; r0 += rows) {
++            const int64_t n = (N - r0 < rows) ? N - r0 : rows;
++            bf16_to_f16((const uint16_t*) W_blocks + r0 * K, scratch_, n * K, stream_);
++            f16(X, scratch_, Y + r0, T, n, K, ldy, beta);
++        }
++        return;
++    }
+     if (N * K > scratch_elems_) {
+         // Too large for the scratch at once: in row slices.
+         const int64_t rows = scratch_elems_ / K;
+@@ -789,15 +800,18 @@ void Gemm::native_bf16(const uint16_t* X, int ggml_type, const void* W_blocks, u
+         return;
+     }
+     // the weight's rows dequantized once (in row slices when the scratch cannot hold them all), then every token of the
+-    // chunk against them, as many at a time as the FP32 buffer holds
++    // chunk against them, as many at a time as the FP32 buffer holds.  A BF16 weight is dense values, not GGUF blocks:
++    // its rows are widened to FP16 instead (exact within FP16's range), and the product below is unchanged.
+     const int64_t rows = std::min<int64_t>(N, scratch_elems_ / K);
+     if (rows <= 0 || scratch_ == nullptr || nat_ == nullptr || nat_elems_ < rows) {
+         basalt::log::error("basalt", "prefill gemm: no buffer for a native product of %lld x %lld", (long long) N, (long long) K);
+         std::exit(1);
+     }
++    const bool widen = ggml_type == kBF16;
+     for (int64_t r0 = 0; r0 < N; r0 += rows) {
+         const int64_t n = std::min<int64_t>(rows, N - r0);
+-        basalt::kernels::dequant_f16(ggml_type, W_blocks, r0, n, K, scratch_, stream_);
++        if (widen) bf16_to_f16((const uint16_t*) W_blocks + r0 * K, scratch_, n * K, stream_);
++        else basalt::kernels::dequant_f16(ggml_type, W_blocks, r0, n, K, scratch_, stream_);
+         const int64_t tb = nat_elems_ / n;
+         for (int64_t t0 = 0; t0 < T; t0 += tb) {
+             const int64_t m = std::min<int64_t>(tb, T - t0);
+diff --git a/tools/convert/arch/qwen4exp.py b/tools/convert/arch/qwen4exp.py
+index 615c410..2cde5a8 100644
+--- a/tools/convert/arch/qwen4exp.py
++++ b/tools/convert/arch/qwen4exp.py
+@@ -32,8 +32,9 @@ FORM = {
+     "ple_norm_query.weight": "F32", "ssm_a": "F32", "ssm_conv1d.weight": "F32", "ssm_dt.bias": "F32",
+     "ssm_norm.weight": "F32",
+ }
+-# PLE key encodings the engine reads natively; other quantized keys need --compat-bf16
+-NATIVE_PLE_KEY = {"Q2_0", "Q8_0"}
++# PLE key encodings the engine reads natively (native_dense.cpp's eligible(): type 42, 18, 23, 8 - Q2_0,
++# IQ3_XXS, IQ4_XS and Q8_0); other quantized keys need --compat-bf16
++NATIVE_PLE_KEY = {"Q2_0", "IQ3_XXS", "IQ4_XS", "Q8_0"}
+ 
+ 
+ class Qwen4Exp(Arch):
+diff --git a/tools/convert/model_sections.py b/tools/convert/model_sections.py
+index b317f9c..4da5377 100644
+--- a/tools/convert/model_sections.py
++++ b/tools/convert/model_sections.py
+@@ -65,6 +65,22 @@ def publish_pack(partial: pathlib.Path, out: pathlib.Path, force: bool) -> None:
+ 
+ 
+ FLOAT = {"BF16", "F32", "F16"}
++# The engine's native-serving set, mirrored from src/models/qwen4exp/decode/native_dense.cpp: eligible()
++# matches these suffixes on a 2-D tensor whose type native_mmvq_supported accepts, and BF16 (30) is among
++# them (F32 and F16 are not).  Such a tensor is skipped from the arena, so the pack must index it as a
++# shape-only native row for NativeDense to serve; a pool row would be skipped yet unserveable - "native
++# dense: incompatible matrix" at load, the ref carrying code_bits 0.
++ENGINE_NATIVE_SUFFIXES = (".attn_qkv.weight", ".attn_gate.weight", ".ssm_out.weight", ".attn_q.weight",
++                          ".attn_k.weight", ".attn_v.weight", ".attn_output.weight", ".ffn_gate_shexp.weight",
++                          ".ffn_up_shexp.weight", ".ffn_down_shexp.weight", ".ffn_gate.weight", ".ffn_up.weight",
++                          ".ffn_down.weight")
++ENGINE_NATIVE_FLOAT = {"BF16"}
++
++
++def engine_native(name: str, t) -> bool:
++    """True when the engine serves this tensor from the source GGUF instead of the arena (native_dense.cpp)."""
++    return (name.startswith("blk.") and t.type_name in ENGINE_NATIVE_FLOAT and len(t.shape) == 2
++            and any(name.endswith(s) for s in ENGINE_NATIVE_SUFFIXES))
+ ROLES = ("gate", "up", "down")
+ ALIGN = 64                      # between the tensors of `dense`
+ EXPERT_RE = re.compile(r"^blk\.\d+\.ffn_(gate|up|down|gate_up)_exps\.(weight|scale|input_scale)$")
+@@ -299,8 +315,10 @@ class Dense:
+             if is_expert(name) or name in arch.not_in_dense or (only is not None and not only(name)):
+                 continue
+             form = arch.form_of(name)
+-            # quantized tensors are served from the source unless the pool needs them dequantized (--compat-bf16)
+-            native = t.type_name not in FLOAT and arch.native(name, t.type_name)
++            # quantized tensors are served from the source unless the pool needs them dequantized (--compat-bf16),
++            # and so is a BF16 tensor on one of the engine's native-serving names (engine_native): the engine
++            # skips it from the arena either way, so a pool row for it would never load
++            native = arch.native(name, t.type_name) and (t.type_name not in FLOAT or engine_native(name, t))
+             # a row gives the first dimension and the rest flattened; meta.tensors has a served tensor's own shape
+             if t.type_name not in FLOAT and not native and not compat_bf16:
+                 problems.append(f"{name} is {t.type_name}, but the engine requires {form}; use --compat-bf16")
